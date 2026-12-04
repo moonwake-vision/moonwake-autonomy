@@ -4,7 +4,7 @@
 
 本仓库采用 **ROS 2 Monorepo**：一个 Git 仓库对应一个 ROS 2 Workspace，所有上位机 Package 在同一个版本下构建、联调和部署。MCU 固件不放在本仓库中，但双方使用的接口和协议必须具有明确、可追踪的版本。
 
-> 当前状态：仓库基础结构已经建立，尚未包含可运行的 ROS 2 Package。首个功能任务将从独立分支接入相机采集链路。
+> 当前分支正在开发 VLP-16 雷达接入：已添加点云检查节点、GLIM 源码子模块及无 IMU 测试配置。点云检查节点已完成构建；GLIM 实机建图效果仍待验证。
 
 ## 开发环境
 
@@ -22,6 +22,9 @@
 ```text
 moonwake-autonomy/
 ├── src/                         # 所有 ROS 2 Package
+│   ├── glim/                    # GLIM 核心库（Git 子模块）
+│   ├── glim_ros2/               # GLIM ROS 2 接口（Git 子模块）
+│   └── moonwake_localization/   # 定位与点云检查
 ├── build/                       # colcon 生成，不提交
 ├── install/                     # colcon 生成，不提交
 ├── log/                         # colcon 生成，不提交
@@ -36,7 +39,7 @@ moonwake-autonomy/
 
 仓库根目录只有一套 `build/`、`install/` 和 `log/`。每个 Package 根据实际需要维护自己的 `src/`、`include/`、`launch/`、`config/` 和 `test/`，不得在 Package 内部重复创建工作区级构建目录。
 
-计划中的模块边界如下。表中的 Package 会在对应功能开始开发时创建，不提前建立没有内容的空包。
+模块边界如下。除当前分支已有的 `moonwake_localization` 和第三方子模块外，其他 Package 按对应功能的开发进度创建。
 
 | Package | 职责 |
 | --- | --- |
@@ -60,7 +63,10 @@ cd moonwake-autonomy
 
 git remote add upstream git@github.com:moonwake-vision/moonwake-autonomy.git
 git remote -v
+git submodule update --init --recursive
 ```
+
+GLIM 子模块固定在主仓库记录的提交，目前使用个人 Fork 的 SSH 地址；获取时需要能够访问对应仓库。团队集成时应共同确认子模块仓库的长期维护方式和访问权限。
 
 固定约定为：
 
@@ -83,22 +89,46 @@ git switch -c feat/camera-usb-capture
 
 ## 构建与测试
 
-当前初始化版本还没有 ROS 2 Package，执行 `colcon list` 没有输出属于正常现象。首个 Package 合入后，在 Ubuntu 22.04 中从仓库根目录执行：
+在 Ubuntu 22.04 上，从仓库根目录构建当前点云检查节点：
 
 ```bash
 source /opt/ros/humble/setup.bash
-
-rosdep install --from-paths src --ignore-src -r -y
-colcon build --symlink-install
-
+colcon build --symlink-install --packages-select moonwake_localization
 source install/setup.bash
-colcon test
-colcon test-result --verbose
+ros2 run moonwake_localization pointcloud_preflight_node
 ```
 
 修改 C++ 源码后必须重新构建。不要把 `--symlink-install` 理解为 C++ 代码无需编译。
 
-具体 Package 的启动方式、参数与验证方法由对应 Package 的 README 说明。仓库根 README 只保留全局入口，不复制各模块的全部使用说明。
+该节点默认订阅 `/velodyne_points`，检查消息结构、坐标系、时间戳及每点的 `time`、`ring`，并输出诊断信息。它不修改或转发点云；使用时需另行启动 Velodyne ROS 2 驱动。当前实现仅在收到消息时报告，尚不能独立检测持续断流。
+
+### VLP-16 无 IMU 的 GLIM 测试
+
+GLIM 的源码构建需要额外的 GTSAM、gtsam_points 等依赖；本配置的全局建图使用 GPU，还需要 CUDA 工具链和图形依赖。当前分支尚未提供完整依赖安装步骤，必须先完成 GLIM 和 `glim_ros` 的构建。
+
+在雷达已供电、网络已配置好后，先单独启动 Velodyne 驱动：
+
+```bash
+source /opt/ros/humble/setup.bash
+ros2 launch velodyne velodyne-all-nodes-VLP16-launch.py
+```
+
+在另一个终端构建本包并启动 GLIM 和点云检查节点：
+
+```bash
+source /opt/ros/humble/setup.bash
+colcon build --symlink-install --packages-select moonwake_localization
+source install/setup.bash
+ros2 launch moonwake_localization glim_vlp16_lidar_only.launch.py
+```
+
+启动文件使用 `config/glim/vlp16_lidar_only/` 中的独立配置：采用 GLIM 的 CT LiDAR-only 里程计，关闭子图和全局建图中的 IMU 因子，并将点云输入设为 `/velodyne_points`。`RELIABLE / VOLATILE` 订阅 QoS 对应此前观测到的 Velodyne 发布端；更换驱动配置后应重新核对。
+
+此版本 GLIM 仍会建立一个未使用的 IMU 订阅，配置中的 `/moonwake_unused_imu` 是占位话题，不表示需要接入 IMU。`velodyne` 暂时作为位姿和点云坐标系，不代表已经完成雷达到船体的外参标定。
+
+GLIM 正常退出时会保存结果；启动文件默认使用 `/tmp` 下每次不同的目录，并在启动参数中显示该路径。`/tmp` 不保证长期保存，需要保留结果时可通过 `dump_path` 指定一个未使用的目录。
+
+目前已通过无界面模块加载和模拟点云到 LiDAR 里程计的基本测试，但真实雷达的点云排列、时间戳、GPU 建图与可视化效果仍需实机验证。GLIM 自带窗口和 RViz 模块默认启用；RViz 中可使用 `map` 固定坐标系和 `/glim_ros/map` 点云话题观察地图。
 
 ## 版本与验证含义
 
